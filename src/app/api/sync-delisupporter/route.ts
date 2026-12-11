@@ -3,6 +3,11 @@ import {
   DELICOUNT_TO_DELISUPPORTER_STORES,
   syncDailyProductionToDeliSupporter,
 } from '@/lib/sync-delisupporter';
+import {
+  checkApiRateLimit,
+  getClientIp,
+  verifyOptionalSyncKey,
+} from '@/lib/security-guard';
 
 export const maxDuration = 180;
 
@@ -17,6 +22,22 @@ export const maxDuration = 180;
  */
 export async function POST(req: NextRequest) {
   try {
+    // S-Sphere / S-Guardian 連携を止めない緩やかなレート制限（10分間60回/IP）＋任意共有鍵対応
+    if (!verifyOptionalSyncKey(req)) {
+      return NextResponse.json(
+        { success: false, error: 'Unauthorized sync key' },
+        { status: 401 }
+      );
+    }
+    const ip = getClientIp(req);
+    const rate = checkApiRateLimit(`sync-delisupporter:${ip}`, 60, 10 * 60 * 1000);
+    if (!rate.allowed) {
+      return NextResponse.json(
+        { success: false, error: 'Too many requests' },
+        { status: 429, headers: { 'Retry-After': String(rate.retryAfterSec) } }
+      );
+    }
+
     const body = await req.json().catch(() => ({}));
     const { storeId, dryRun = false } = body;
 

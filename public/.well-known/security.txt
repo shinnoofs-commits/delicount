@@ -1,0 +1,5 @@
+# S-DeliCount Security Policy (RFC 9116)
+# Internal business application. Unauthorized access or automated scanning is prohibited.
+Contact: https://studio--ver41-13613744-4a01f.us-central1.hosted.app/
+Preferred-Languages: ja, en
+Expires: 2027-12-31T23:59:59.000Z
