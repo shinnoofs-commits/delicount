@@ -11,6 +11,8 @@ runConfig:
 env:
   - variable: GEMINI_API_KEY
     secret: gemini-api-key
+  - variable: DAILY_REPORT_WASTE_API_KEY
+    secret: daily-report-waste-api-key
   - variable: SMAREGI_CONTRACT_ID
     value: skul746r1
   - variable: SMAREGI_CLIENT_ID
