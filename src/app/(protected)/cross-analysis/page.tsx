@@ -287,10 +287,28 @@ export default function CrossAnalysisPage() {
     // --- Time Analysis ---
     const dayHourCount: Record<string, number> = {};
     const categoryDayHourCount: Record<string, Record<string, number>> = { 'all': {} };
+    const categoryDayHourTxCount: Record<string, Record<string, number>> = { 'all': {} };
     const dayHourProductSales = new Map<string, Map<string, number>>(); // dayHourKey -> productName -> totalQty
+    const dayHourProductTxCount = new Map<string, Map<string, number>>(); // dayHourKey -> productName -> txCount
     const dayProductProduction = new Map<string, Map<string, number>>(); // dayKey (月, 火) -> productName -> totalQty
     const targetTimeSlots: Record<string, number> = { ...defaultTimeSlots };
     const DOW = ['日', '月', '火', '水', '木', '金', '土', '祝'];
+    const DISPLAY_DAYS = ['月', '火', '水', '木', '金', '土', '日', '祝'];
+
+    const activeDatesSet = new Set<string>();
+    const dayActiveDatesMap = new Map<string, Set<string>>();
+    DISPLAY_DAYS.forEach(d => dayActiveDatesMap.set(d, new Set<string>()));
+
+    const createEmptyTimeSlotStat = () => ({
+      sales: 0,
+      txCount: 0,
+      byDay: Object.fromEntries(DISPLAY_DAYS.map(d => [d, { sales: 0, txCount: 0 }])) as Record<string, { sales: number; txCount: number }>
+    });
+    const timeSlotStats: Record<string, ReturnType<typeof createEmptyTimeSlotStat>> = {
+      '10-13': createEmptyTimeSlotStat(),
+      '16-18': createEmptyTimeSlotStat(),
+      '18-19': createEmptyTimeSlotStat(),
+    };
 
     // Process Sales to build dayProductProduction
     filteredTransactions.forEach(tx => {
@@ -325,6 +343,7 @@ export default function CrossAnalysisPage() {
     filteredTransactions.forEach(tx => {
       // Time Analysis
       const d = new Date(tx.date);
+      const dateStr = format(d, 'yyyy-MM-dd');
       const hourNum = d.getHours();
       const minNum = d.getMinutes();
       let hour = hourNum.toString().padStart(2, '0');
@@ -337,10 +356,43 @@ export default function CrossAnalysisPage() {
       const isHoliday = holiday_jp.isHoliday(d);
       const day = isHoliday ? '祝' : DOW[d.getDay()];
       const dayHourKey = `${day}-${hour}`;
+
+      activeDatesSet.add(dateStr);
+      if (!dayActiveDatesMap.has(day)) dayActiveDatesMap.set(day, new Set<string>());
+      dayActiveDatesMap.get(day)!.add(dateStr);
       
-      if (hourNum >= 10 && hourNum < 13) targetTimeSlots['10-13'] += tx.totalAmount;
-      if (hourNum >= 16 && hourNum < 18) targetTimeSlots['16-18'] += tx.totalAmount;
-      if (hourNum >= 18 && hourNum < 19) targetTimeSlots['18-19'] += tx.totalAmount;
+      // Net sales (税抜純売上)
+      const txNetSales = tx.taxAmount !== undefined 
+        ? tx.totalAmount 
+        : (tx.finalAmount ? Math.round(tx.finalAmount / 1.08) : tx.totalAmount);
+
+      if (hourNum >= 10 && hourNum < 13) {
+        targetTimeSlots['10-13'] += txNetSales;
+        timeSlotStats['10-13'].sales += txNetSales;
+        timeSlotStats['10-13'].txCount += 1;
+        if (timeSlotStats['10-13'].byDay[day]) {
+          timeSlotStats['10-13'].byDay[day].sales += txNetSales;
+          timeSlotStats['10-13'].byDay[day].txCount += 1;
+        }
+      }
+      if (hourNum >= 16 && hourNum < 18) {
+        targetTimeSlots['16-18'] += txNetSales;
+        timeSlotStats['16-18'].sales += txNetSales;
+        timeSlotStats['16-18'].txCount += 1;
+        if (timeSlotStats['16-18'].byDay[day]) {
+          timeSlotStats['16-18'].byDay[day].sales += txNetSales;
+          timeSlotStats['16-18'].byDay[day].txCount += 1;
+        }
+      }
+      if (hourNum >= 18 && hourNum < 19) {
+        targetTimeSlots['18-19'] += txNetSales;
+        timeSlotStats['18-19'].sales += txNetSales;
+        timeSlotStats['18-19'].txCount += 1;
+        if (timeSlotStats['18-19'].byDay[day]) {
+          timeSlotStats['18-19'].byDay[day].sales += txNetSales;
+          timeSlotStats['18-19'].byDay[day].txCount += 1;
+        }
+      }
       
       // Calculate overall tx discount info if it's bundle
       const bundleVal = tx.discount ? tx.discount.value : 0;
@@ -349,17 +401,28 @@ export default function CrossAnalysisPage() {
 
       // Ensure DayHour exists
       if (!dayHourCount[dayHourKey]) dayHourCount[dayHourKey] = 0;
-      dayHourCount[dayHourKey] += tx.totalAmount;
+      dayHourCount[dayHourKey] += txNetSales;
       if (!categoryDayHourCount['all'][dayHourKey]) categoryDayHourCount['all'][dayHourKey] = 0;
-      categoryDayHourCount['all'][dayHourKey] += tx.totalAmount;
+      categoryDayHourCount['all'][dayHourKey] += txNetSales;
+      if (!categoryDayHourTxCount['all'][dayHourKey]) categoryDayHourTxCount['all'][dayHourKey] = 0;
+      categoryDayHourTxCount['all'][dayHourKey] += 1;
 
       if (!dayHourProductSales.has(dayHourKey)) dayHourProductSales.set(dayHourKey, new Map());
+      if (!dayHourProductTxCount.has(dayHourKey)) dayHourProductTxCount.set(dayHourKey, new Map());
       const innerProductMap = dayHourProductSales.get(dayHourKey)!;
+      const innerProductTxMap = dayHourProductTxCount.get(dayHourKey)!;
+      const txSeenProducts = new Set<string>();
+      const txSeenCategories = new Set<string>();
+
       tx.items.forEach(item => {
         const resolvedId = getResolvedProductId(item.productId, item.productCode, item.name);
         const prod = productMap.get(resolvedId.split('__')[0]);
         const finalName = prod?.name || item.name;
         innerProductMap.set(finalName, (innerProductMap.get(finalName) || 0) + item.quantity);
+        txSeenProducts.add(finalName);
+      });
+      txSeenProducts.forEach(pName => {
+        innerProductTxMap.set(pName, (innerProductTxMap.get(pName) || 0) + 1);
       });
 
       // Basket Analysis logic (Pairs of sorted items)
@@ -400,7 +463,7 @@ export default function CrossAnalysisPage() {
         const stat = productStats.get(resolvedId)!;
         stat.qty += item.quantity;
         
-        const itemRev = (item.unitPrice * item.quantity) * (1 - actualItemDiscRate);
+        const itemRev = item.netAmount !== undefined ? item.netAmount : ((item.unitPrice * item.quantity) * (1 - actualItemDiscRate));
         const itemBase = item.unitPrice * item.quantity;
         stat.revenue += itemRev;
         stat.totalBaseAmount += itemBase;
@@ -420,7 +483,14 @@ export default function CrossAnalysisPage() {
         const cat = getCategory(item);
         if (!categoryDayHourCount[cat]) categoryDayHourCount[cat] = {};
         if (!categoryDayHourCount[cat][dayHourKey]) categoryDayHourCount[cat][dayHourKey] = 0;
-        categoryDayHourCount[cat][dayHourKey] += (item.unitPrice * item.quantity) * (1 - actualItemDiscRate);
+        categoryDayHourCount[cat][dayHourKey] += itemRev;
+        txSeenCategories.add(cat);
+      });
+
+      txSeenCategories.forEach(cat => {
+        if (!categoryDayHourTxCount[cat]) categoryDayHourTxCount[cat] = {};
+        if (!categoryDayHourTxCount[cat][dayHourKey]) categoryDayHourTxCount[cat][dayHourKey] = 0;
+        categoryDayHourTxCount[cat][dayHourKey] += 1;
       });
     });
 
@@ -574,6 +644,12 @@ export default function CrossAnalysisPage() {
       { name: '40%超', value: totalExtreme },
     ];
 
+    const dayActiveDaysCount: Record<string, number> = {};
+    DISPLAY_DAYS.forEach(d => {
+      dayActiveDaysCount[d] = dayActiveDatesMap.get(d)?.size || 0;
+    });
+    const totalActiveDays = activeDatesSet.size;
+
     setAnalysisData({ 
       allPairs,
       prodCatByName,
@@ -583,10 +659,15 @@ export default function CrossAnalysisPage() {
       pieData: pData, 
       timeDayData: dayHourCount, 
       categoryTimeData: categoryDayHourCount, 
+      categoryDayHourTxCount,
       targetTimeSlots, 
+      timeSlotStats,
+      dayActiveDaysCount,
+      totalActiveDays,
       availableCategories,
       categoryStats,
       dayHourProductSales,
+      dayHourProductTxCount,
       dayProductProduction,
       dayProductWaste,
       catsAndAbc
@@ -632,10 +713,15 @@ export default function CrossAnalysisPage() {
   const pieData: any[] = analysisData?.pieData || [];
   const timeDayData: any[] = analysisData?.timeDayData || [];
   const categoryTimeData: any = analysisData?.categoryTimeData || {};
+  const categoryDayHourTxCount: any = analysisData?.categoryDayHourTxCount || {};
   const targetTimeSlots: any = analysisData?.targetTimeSlots || {};
+  const timeSlotStats: any = analysisData?.timeSlotStats || {};
+  const dayActiveDaysCount: Record<string, number> = analysisData?.dayActiveDaysCount || {};
+  const totalActiveDays: number = analysisData?.totalActiveDays || 0;
   const availableCategories: any[] = analysisData?.availableCategories || [];
   const categoryStats: Map<string, any> = analysisData?.categoryStats || new Map();
   const dayHourProductSales: Map<string, Map<string, number>> = analysisData?.dayHourProductSales || new Map();
+  const dayHourProductTxCount: Map<string, Map<string, number>> = analysisData?.dayHourProductTxCount || new Map();
   const dayProductProduction: Map<string, Map<string, number>> = analysisData?.dayProductProduction || new Map();
   const dayProductWaste: Map<string, Map<string, number>> = analysisData?.dayProductWaste || new Map();
 
@@ -1220,23 +1306,88 @@ export default function CrossAnalysisPage() {
           <Card>
             <CardHeader>
               <CardTitle>曜日・時間帯別 ヒートマップ</CardTitle>
-              <CardDescription>売上や数量が集中している部分が濃く表示されます。</CardDescription>
+              <CardDescription>売上や数量が集中している部分が濃く表示されます。各セルの上段は売上金額（または販売数量）、下段は取引件数（客数）です。</CardDescription>
             </CardHeader>
             <CardContent className="space-y-8 overflow-auto">
               
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
-                <div className="p-4 bg-primary/5 rounded-lg border border-primary/10">
-                  <div className="text-xs font-bold text-muted-foreground mb-1">10:00 - 13:00 (ランチタイム前)</div>
-                  <div className="text-2xl font-black text-primary">¥{Math.floor(targetTimeSlots['10-13'] || 0).toLocaleString()}</div>
-                </div>
-                <div className="p-4 bg-primary/5 rounded-lg border border-primary/10">
-                  <div className="text-xs font-bold text-muted-foreground mb-1">16:00 - 18:00 (夕方ピーク前)</div>
-                  <div className="text-2xl font-black text-primary">¥{Math.floor(targetTimeSlots['16-18'] || 0).toLocaleString()}</div>
-                </div>
-                <div className="p-4 bg-primary/5 rounded-lg border border-primary/10">
-                  <div className="text-xs font-bold text-muted-foreground mb-1">18:00 - 19:00 (夜間ピーク)</div>
-                  <div className="text-2xl font-black text-primary">¥{Math.floor(targetTimeSlots['18-19'] || 0).toLocaleString()}</div>
-                </div>
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 mb-4">
+                {[
+                  { key: '10-13', label: '10:00 - 13:00 (ランチタイム前)' },
+                  { key: '16-18', label: '16:00 - 18:00 (夕方ピーク前)' },
+                  { key: '18-19', label: '18:00 - 19:00 (夜間ピーク)' },
+                ].map((slot) => {
+                  const stat = timeSlotStats?.[slot.key] || { sales: targetTimeSlots[slot.key] || 0, txCount: 0, byDay: {} };
+                  const avgTx = totalActiveDays > 0 ? stat.txCount / totalActiveDays : 0;
+                  const avgSales = totalActiveDays > 0 ? stat.sales / totalActiveDays : 0;
+                  const slotDays = ['月', '火', '水', '木', '金', '土', '日', '祝'];
+                  return (
+                    <div key={slot.key} className="p-4 bg-primary/5 rounded-xl border border-primary/15 flex flex-col gap-3">
+                      <div className="flex items-center justify-between border-b border-primary/10 pb-2">
+                        <div className="text-xs font-black text-foreground">{slot.label}</div>
+                        <span className="text-[10px] font-bold text-muted-foreground bg-background px-2 py-0.5 rounded-full border">
+                          集計日数: {totalActiveDays}日
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-2">
+                        <div className="bg-background/80 rounded-lg p-2 border border-primary/10">
+                          <div className="text-[10px] font-bold text-muted-foreground">合計純売上</div>
+                          <div className="text-lg font-black text-primary tabular-nums">
+                            ¥{Math.floor(stat.sales || 0).toLocaleString()}
+                          </div>
+                          <div className="text-[10px] font-semibold text-muted-foreground tabular-nums">
+                            日平均 ¥{Math.round(avgSales).toLocaleString()}
+                          </div>
+                        </div>
+                        <div className="bg-background/80 rounded-lg p-2 border border-emerald-500/20">
+                          <div className="text-[10px] font-bold text-muted-foreground">合計取引件数</div>
+                          <div className="text-lg font-black text-emerald-600 dark:text-emerald-400 tabular-nums">
+                            {(stat.txCount || 0).toLocaleString()}<span className="text-xs ml-0.5">件</span>
+                          </div>
+                          <div className="text-[10px] font-semibold text-muted-foreground">
+                            期間累計レシート数
+                          </div>
+                        </div>
+                        <div className="bg-background/80 rounded-lg p-2 border border-blue-500/20">
+                          <div className="text-[10px] font-bold text-muted-foreground">平均取引件数</div>
+                          <div className="text-lg font-black text-blue-600 dark:text-blue-400 tabular-nums">
+                            {avgTx.toFixed(1)}<span className="text-xs ml-0.5">件/日</span>
+                          </div>
+                          <div className="text-[10px] font-semibold text-muted-foreground">
+                            1日あたり平均
+                          </div>
+                        </div>
+                      </div>
+                      <div className="bg-background/90 rounded-lg p-2 border border-border/60">
+                        <div className="text-[10px] font-black text-muted-foreground mb-1.5 flex items-center justify-between">
+                          <span>曜日別 取引件数（合計 / 1日平均 / 純売上）</span>
+                        </div>
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {slotDays.map(d => {
+                            const dStat = stat.byDay?.[d] || { sales: 0, txCount: 0 };
+                            const dDays = dayActiveDaysCount?.[d] || 0;
+                            const dAvgTx = dDays > 0 ? dStat.txCount / dDays : 0;
+                            return (
+                              <div key={d} className="px-1.5 py-1 rounded bg-muted/30 border border-border/40 text-center">
+                                <div className={cn("text-[10px] font-black", d === '祝' || d === '日' ? "text-destructive" : d === '土' ? "text-blue-600" : "text-foreground")}>
+                                  {d} <span className="text-[9px] font-normal text-muted-foreground">({dDays}日)</span>
+                                </div>
+                                <div className="text-[11px] font-black text-emerald-700 dark:text-emerald-400 tabular-nums leading-tight">
+                                  計 {dStat.txCount.toLocaleString()}件
+                                </div>
+                                <div className="text-[10px] font-bold text-blue-600 dark:text-blue-400 tabular-nums leading-tight">
+                                  平均 {dAvgTx.toFixed(1)}件
+                                </div>
+                                <div className="text-[9px] font-semibold text-muted-foreground tabular-nums leading-tight mt-0.5">
+                                  ¥{Math.floor(dStat.sales).toLocaleString()}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
 
               <div className="flex flex-col gap-6">
@@ -1286,13 +1437,13 @@ export default function CrossAnalysisPage() {
                   )}
                 </div>
 
-                <div className="min-w-[800px] border-2 border-primary/5 rounded-2xl p-4 bg-background">
+                <div className="min-w-[900px] border-2 border-primary/5 rounded-2xl p-4 bg-background">
                   <h3 className="font-black text-xl mb-4 flex items-center gap-2">
                     <Activity className="h-5 w-5 text-primary" />
-                    {heatmapProduct !== 'all' ? heatmapProduct : (heatmapCategory === 'all' ? '全体' : heatmapCategory)} - 曜日時間帯別 {heatmapProduct !== 'all' ? '販売数量' : '売上金額'}実績
+                    {heatmapProduct !== 'all' ? heatmapProduct : (heatmapCategory === 'all' ? '全体' : heatmapCategory)} - 曜日時間帯別 {heatmapProduct !== 'all' ? '販売数量' : '売上金額'}・取引件数実績
                   </h3>
                   <div className="p-2 text-[10px] text-muted-foreground font-bold bg-muted/20 rounded-md mb-4 inline-block">
-                    ※ セルをタッチすると、その時間の売れ筋商品（製造対販売比）を表示します。
+                    ※ 各セルの上段は{heatmapProduct !== 'all' ? '販売数量' : '純売上金額'}、下段（緑字）は取引件数です。セルをタッチすると、その時間の売れ筋商品（製造対販売比）を表示します。
                   </div>
                   <Table className="border-collapse">
                     <TableHeader>
@@ -1303,6 +1454,7 @@ export default function CrossAnalysisPage() {
                             {bucket}
                           </TableHead>
                         ))}
+                        <TableHead className="text-center font-black bg-emerald-50/70 dark:bg-emerald-950/30 border text-emerald-700 dark:text-emerald-400 whitespace-nowrap text-xs">曜日合計<br/><span className="text-[9px] font-bold">(売上/取引件数)</span></TableHead>
                         <TableHead className="text-center font-black bg-muted/50 border text-blue-600 whitespace-nowrap text-xs">製造数</TableHead>
                         <TableHead className="text-center font-black bg-muted/50 border rounded-tr-xl text-blue-600 whitespace-nowrap text-xs">販売率</TableHead>
                       </TableRow>
@@ -1319,6 +1471,15 @@ export default function CrossAnalysisPage() {
                             return dayHourProductSales.get(key)?.get(heatmapProduct) || 0;
                           } else {
                             return ((categoryTimeData as any)[heatmapCategory] || {})[key] || 0;
+                          }
+                        };
+
+                        const getTxCount = (day: string, hour: string) => {
+                          const key = `${day}-${hour}`;
+                          if (heatmapProduct !== 'all') {
+                            return dayHourProductTxCount.get(key)?.get(heatmapProduct) || 0;
+                          } else {
+                            return ((categoryDayHourTxCount as any)[heatmapCategory] || {})[key] || 0;
                           }
                         };
 
@@ -1365,31 +1526,54 @@ export default function CrossAnalysisPage() {
                           TIME_BUCKETS.map((bucket) => getValue(day, getBucketHour(bucket)))
                         ), 1); // Avoid division by zero
 
-                        return displayDays.map(day => {
+                        let grandTotalVal = 0;
+                        let grandTotalTx = 0;
+                        let grandTotalProd = 0;
+                        let grandTotalSalesQty = 0;
+
+                        const rows = displayDays.map(day => {
                           const { prodTotal, salesTotal } = getDayCategoryData(day);
                           const salesRate = prodTotal > 0 ? (salesTotal / prodTotal) * 100 : 0;
+                          const rowValTotal = TIME_BUCKETS.reduce((sum, b) => sum + getValue(day, getBucketHour(b)), 0);
+                          const rowTxTotal = TIME_BUCKETS.reduce((sum, b) => sum + getTxCount(day, getBucketHour(b)), 0);
+                          const activeDaysForDow = dayActiveDaysCount?.[day] || 0;
+                          const avgRowTx = activeDaysForDow > 0 ? rowTxTotal / activeDaysForDow : 0;
+
+                          grandTotalVal += rowValTotal;
+                          grandTotalTx += rowTxTotal;
+                          grandTotalProd += prodTotal;
+                          grandTotalSalesQty += salesTotal;
                           
                           return (
                             <TableRow key={day} className="border-none group">
                               <TableCell className={cn(
-                                "font-black text-center bg-muted/20 border group-hover:bg-primary/5 transition-colors",
+                                "font-black text-center bg-muted/20 border group-hover:bg-primary/5 transition-colors whitespace-nowrap",
                                 day === '祝' && "text-destructive"
-                              )}>{day}</TableCell>
+                              )}>
+                                <div>{day}</div>
+                                <div className="text-[9px] font-semibold text-muted-foreground">({activeDaysForDow}日)</div>
+                              </TableCell>
                               {TIME_BUCKETS.map((bucket, i) => {
                                 const h = getBucketHour(bucket);
                                 const val = getValue(day, h);
+                                const txCnt = getTxCount(day, h);
                                 const opacity = val / globalMaxVal;
                                 return (
                                   <TableCell 
                                     key={i} 
-                                    className="text-center font-bold tabular-nums text-[13px] border cursor-pointer hover:ring-2 hover:ring-primary hover:z-10 transition-all active:scale-95" 
+                                    className="text-center font-bold tabular-nums text-[12px] border cursor-pointer hover:ring-2 hover:ring-primary hover:z-10 transition-all active:scale-95 px-1.5 py-1.5" 
                                     style={{ backgroundColor: `rgba(245, 158, 11, ${opacity * 0.7})` }}
                                     onClick={() => setSelectedCell({ day, hour: h })}
                                   >
                                     <div className="flex flex-col items-center justify-center">
                                       <span>{val > 0 ? Math.floor(val).toLocaleString() : '-'}</span>
+                                      {txCnt > 0 && (
+                                        <span className="text-[10px] font-extrabold text-emerald-700 dark:text-emerald-300 leading-tight mt-0.5">
+                                          {txCnt.toLocaleString()}件
+                                        </span>
+                                      )}
                                       {heatmapProduct !== 'all' && prodTotal > 0 && val > 0 && (
-                                        <span className="text-blue-600 mt-0.5 leading-none">
+                                        <span className="text-[10px] text-blue-600 mt-0.5 leading-none">
                                           {((val / prodTotal) * 100).toFixed(1)}%
                                         </span>
                                       )}
@@ -1397,6 +1581,21 @@ export default function CrossAnalysisPage() {
                                   </TableCell>
                                 )
                               })}
+                              <TableCell className="text-center font-black tabular-nums border text-[12px] bg-emerald-50/40 dark:bg-emerald-950/20 px-2 py-1.5 whitespace-nowrap">
+                                <div className="flex flex-col items-center justify-center">
+                                  <span className="text-foreground">
+                                    {rowValTotal > 0 ? (heatmapProduct !== 'all' ? `${Math.floor(rowValTotal).toLocaleString()}個` : `¥${Math.floor(rowValTotal).toLocaleString()}`) : '-'}
+                                  </span>
+                                  <span className="text-[11px] font-extrabold text-emerald-700 dark:text-emerald-400 leading-tight mt-0.5">
+                                    計 {rowTxTotal.toLocaleString()}件
+                                  </span>
+                                  {activeDaysForDow > 0 && (
+                                    <span className="text-[10px] font-bold text-blue-600 dark:text-blue-400 leading-tight">
+                                      平均 {avgRowTx.toFixed(1)}件/日
+                                    </span>
+                                  )}
+                                </div>
+                              </TableCell>
                               <TableCell className="text-center font-black tabular-nums border text-[13px] text-blue-600 bg-blue-50/30">
                                 {prodTotal > 0 ? prodTotal.toLocaleString() : '-'}
                               </TableCell>
@@ -1409,6 +1608,65 @@ export default function CrossAnalysisPage() {
                             </TableRow>
                           );
                         });
+
+                        const grandSalesRate = grandTotalProd > 0 ? (grandTotalSalesQty / grandTotalProd) * 100 : 0;
+                        const grandAvgTx = totalActiveDays > 0 ? grandTotalTx / totalActiveDays : 0;
+
+                        return (
+                          <>
+                            {rows}
+                            <TableRow className="border-t-2 border-primary/20 bg-muted/40 font-black">
+                              <TableCell className="font-black text-center border bg-muted/60 whitespace-nowrap">
+                                <div>合計</div>
+                                <div className="text-[9px] font-semibold text-muted-foreground">({totalActiveDays}日)</div>
+                              </TableCell>
+                              {TIME_BUCKETS.map((bucket, i) => {
+                                const h = getBucketHour(bucket);
+                                const colValTotal = displayDays.reduce((s, d) => s + getValue(d, h), 0);
+                                const colTxTotal = displayDays.reduce((s, d) => s + getTxCount(d, h), 0);
+                                const colAvgTx = totalActiveDays > 0 ? colTxTotal / totalActiveDays : 0;
+                                return (
+                                  <TableCell key={i} className="text-center tabular-nums text-[11px] border px-1 py-1.5 bg-muted/30">
+                                    <div className="flex flex-col items-center justify-center">
+                                      <span className="font-black">{colValTotal > 0 ? Math.floor(colValTotal).toLocaleString() : '-'}</span>
+                                      {colTxTotal > 0 && (
+                                        <>
+                                          <span className="text-[10px] font-extrabold text-emerald-700 dark:text-emerald-400 leading-tight mt-0.5">
+                                            {colTxTotal.toLocaleString()}件
+                                          </span>
+                                          <span className="text-[9px] font-bold text-blue-600 dark:text-blue-400 leading-tight">
+                                            ({colAvgTx.toFixed(1)}/日)
+                                          </span>
+                                        </>
+                                      )}
+                                    </div>
+                                  </TableCell>
+                                );
+                              })}
+                              <TableCell className="text-center font-black tabular-nums border text-[12px] bg-emerald-100/60 dark:bg-emerald-950/40 px-2 py-1.5 whitespace-nowrap">
+                                <div className="flex flex-col items-center justify-center">
+                                  <span className="text-primary">
+                                    {grandTotalVal > 0 ? (heatmapProduct !== 'all' ? `${Math.floor(grandTotalVal).toLocaleString()}個` : `¥${Math.floor(grandTotalVal).toLocaleString()}`) : '-'}
+                                  </span>
+                                  <span className="text-[11px] font-extrabold text-emerald-700 dark:text-emerald-400 leading-tight mt-0.5">
+                                    総計 {grandTotalTx.toLocaleString()}件
+                                  </span>
+                                  {totalActiveDays > 0 && (
+                                    <span className="text-[10px] font-bold text-blue-600 dark:text-blue-400 leading-tight">
+                                      平均 {grandAvgTx.toFixed(1)}件/日
+                                    </span>
+                                  )}
+                                </div>
+                              </TableCell>
+                              <TableCell className="text-center font-black tabular-nums border text-[13px] text-blue-700 bg-blue-100/40">
+                                {grandTotalProd > 0 ? grandTotalProd.toLocaleString() : '-'}
+                              </TableCell>
+                              <TableCell className="text-center font-black tabular-nums border text-[13px] text-blue-700 bg-blue-100/40">
+                                {grandTotalProd > 0 ? `${grandSalesRate.toFixed(1)}%` : '-'}
+                              </TableCell>
+                            </TableRow>
+                          </>
+                        );
                       })()}
                     </TableBody>
                   </Table>

@@ -1,87 +1,206 @@
 rules_version = '2';
 
+// ===============================================================
+// Assumed Data Model — S-DeliCount (ver41-13613744-4a01f)
+// ===============================================================
+//
+// Collection: roles_admin/{uid}
+//   - name: string (optional, <= 500 chars)
+//   - email: string (optional, <= 500 chars)
+//   - role: string ('admin')
+//
+// Collection: stores/{storeId}
+//   - name: string (<= 500 chars)
+//   - email: string (optional, <= 500 chars)
+//   - userId: string (optional for 'master', immutable for store owners)
+//   - isAdmin: bool (optional, immutable for store owners)
+//   - isMaster: bool (optional)
+//   - categories: list<string> (optional, <= 500 items)
+//   - createdAt: timestamp (optional)
+//   Subcollections:
+//     - products/{productId}
+//     - price_history/{historyId}
+//     - waste/{wasteId}
+//     - production/{productionId}
+//     - transactions/{transactionId} & soldItems/{soldItemId}
+//     - daily_transactions/{dailyTxId}
+//     - product_boxes/{categoryId} (cross-store readable by signed-in users for master sync)
+//     - daily_wastes/{dailyWasteId}
+//     - monthly_abc_boxes/{monthId} (YYYY-MM; id, storeId, month, updatedAt, days<=31)
+//     - pos_backup_metadata/{backupId}
+//
+// Collection: ai_analyses/{analysisId}
+//   - userId: string (required, owner UID)
+//   - summary: string (optional, <= 200000 chars)
+//   - period: string (optional, <= 1000 chars)
+//   - createdAt: timestamp (optional)
+// ===============================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // ===============================================================
+    // Helper Functions & Domain Validators
+    // ===============================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
     function isAdmin() {
-      return request.auth != null && exists(/databases/$(database)/documents/roles_admin/$(request.auth.uid));
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/roles_admin/$(request.auth.uid));
     }
 
     function isStoreOwner(storeId) {
-      // Check for existence before accessing data to make the rule more robust.
-      return exists(/databases/$(database)/documents/stores/$(storeId)) &&
-             get(/databases/$(database)/documents/stores/$(storeId)).data.userId == request.auth.uid;
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/stores/$(storeId)) &&
+             get(/databases/$(database)/documents/stores/$(storeId)).data.get('userId', '') == request.auth.uid;
     }
 
+    function isAdminOrStoreOwner(storeId) {
+      return isAdmin() || isStoreOwner(storeId);
+    }
+
+    function isValidAdminRole(data) {
+      return (!('role' in data) || data.role == 'admin') &&
+             (!('name' in data) || (data.name is string && data.name.size() <= 500)) &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 500));
+    }
+
+    function isValidStoreData(data) {
+      return (!('name' in data) || (data.name is string && data.name.size() <= 500)) &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 500)) &&
+             (!('userId' in data) || (data.userId is string && data.userId.size() <= 200)) &&
+             (!('isAdmin' in data) || data.isAdmin is bool) &&
+             (!('isMaster' in data) || data.isMaster is bool) &&
+             (!('categories' in data) || (data.categories is list && data.categories.size() <= 500));
+    }
+
+    function isValidAiAnalysis(data) {
+      return 'userId' in data &&
+             data.userId is string &&
+             data.userId.size() > 0 &&
+             data.userId.size() <= 200 &&
+             (!('summary' in data) || (data.summary is string && data.summary.size() <= 200000)) &&
+             (!('period' in data) || (data.period is string && data.period.size() <= 1000));
+    }
+
+    function isValidMonthlyAbcBox(data, storeId, monthId) {
+      return data.keys().hasOnly(['id', 'storeId', 'month', 'updatedAt', 'days']) &&
+             data.keys().hasAll(['id', 'storeId', 'month', 'updatedAt', 'days']) &&
+             data.id is string &&
+             data.id == monthId &&
+             data.id.matches('^\\d{4}-\\d{2}$') &&
+             data.storeId is string &&
+             data.storeId == storeId &&
+             data.storeId.size() > 0 &&
+             data.storeId.size() <= 200 &&
+             data.month is string &&
+             data.month == monthId &&
+             data.month.matches('^\\d{4}-\\d{2}$') &&
+             data.updatedAt is string &&
+             data.updatedAt.size() > 0 &&
+             data.updatedAt.size() <= 100 &&
+             data.days is map &&
+             data.days.size() <= 31;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Admin role registry — only existing admins may create or delete admin roles
     match /roles_admin/{uid} {
-      allow get: if request.auth.uid == uid || isAdmin();
+      allow get: if isSignedIn() && (request.auth.uid == uid || isAdmin());
       allow list: if isAdmin();
-      allow create: if isAdmin() || request.auth.uid == uid;
-      allow delete: if isAdmin();
+      allow create: if isAdmin() && isValidAdminRole(request.resource.data);
       allow update: if false;
+      allow delete: if isAdmin();
     }
 
+    // Store documents and operational subcollections
     match /stores/{storeId} {
-      // list: allow any authenticated user (client filters by userId)
-      allow list: if request.auth != null;
-      // get: must be admin or the store owner
-      allow get: if isAdmin() || resource.data.userId == request.auth.uid;
-      allow create: if isAdmin() || request.auth.uid == request.resource.data.userId;
-      // `update` can use the helper function
-      allow update: if isAdmin() || isStoreOwner(storeId);
+      allow list: if isSignedIn();
+      allow get: if isSignedIn() && (
+        isAdmin() ||
+        (resource != null && 'userId' in resource.data && resource.data.userId == request.auth.uid)
+      );
+      allow create: if isAdmin() && isValidStoreData(request.resource.data);
+      allow update: if (
+        isAdmin() ||
+        (
+          isStoreOwner(storeId) &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['userId', 'isAdmin'])
+        )
+      ) && isValidStoreData(request.resource.data);
       allow delete: if isAdmin();
 
-      // Apply consistent rules to all subcollections
       match /products/{productId} {
-        allow read, write: if isAdmin() || isStoreOwner(storeId);
+        allow read, write: if isAdminOrStoreOwner(storeId);
       }
 
       match /price_history/{historyId} {
-        allow read, write: if isAdmin() || isStoreOwner(storeId);
+        allow read, write: if isAdminOrStoreOwner(storeId);
       }
-      
+
       match /waste/{wasteId} {
-         allow read: if isAdmin() || isStoreOwner(storeId);
-         allow create: if isAdmin() || request.auth.uid == request.resource.data.userId;
-         allow update, delete: if isAdmin() || isStoreOwner(storeId);
+        allow read, write: if isAdminOrStoreOwner(storeId);
       }
 
       match /production/{productionId} {
-         allow read: if isAdmin() || isStoreOwner(storeId);
-         allow create: if isAdmin() || request.auth.uid == request.resource.data.userId;
-         allow update, delete: if isAdmin() || isStoreOwner(storeId);
+        allow read, write: if isAdminOrStoreOwner(storeId);
       }
 
       match /transactions/{transactionId} {
-        allow read, write: if isAdmin() || isStoreOwner(storeId);
+        allow read, write: if isAdminOrStoreOwner(storeId);
 
         match /soldItems/{soldItemId} {
-           allow read, write: if isAdmin() || isStoreOwner(storeId);
+          allow read, write: if isAdminOrStoreOwner(storeId);
         }
       }
 
       match /daily_transactions/{dailyTxId} {
-        allow read, write: if isAdmin() || isStoreOwner(storeId);
+        allow read, write: if isAdminOrStoreOwner(storeId);
       }
 
       match /product_boxes/{categoryId} {
-        allow read: if request.auth != null;
-        allow write: if isAdmin() || isStoreOwner(storeId);
+        allow read: if isSignedIn();
+        allow write: if isAdminOrStoreOwner(storeId);
       }
 
       match /daily_wastes/{dailyWasteId} {
-        allow read, write: if isAdmin() || isStoreOwner(storeId);
+        allow read, write: if isAdminOrStoreOwner(storeId);
+      }
+
+      match /monthly_abc_boxes/{monthId} {
+        allow read, delete: if isAdminOrStoreOwner(storeId);
+        allow create: if isAdminOrStoreOwner(storeId) &&
+                         isValidMonthlyAbcBox(request.resource.data, storeId, monthId);
+        allow update: if isAdminOrStoreOwner(storeId) &&
+                         isValidMonthlyAbcBox(request.resource.data, storeId, monthId) &&
+                         request.resource.data.id == resource.data.id &&
+                         request.resource.data.storeId == resource.data.storeId &&
+                         request.resource.data.month == resource.data.month;
       }
 
       match /pos_backup_metadata/{backupId} {
-        allow read, write: if isAdmin() || isStoreOwner(storeId);
+        allow read, write: if isAdminOrStoreOwner(storeId);
       }
     }
 
+    // AI analysis & chatbot history
     match /ai_analyses/{analysisId} {
-      allow read: if request.auth != null && (isAdmin() || resource.data.userId == request.auth.uid);
-      allow create: if request.auth != null && (isAdmin() || request.resource.data.userId == request.auth.uid);
-      allow delete: if request.auth != null && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow read, delete: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create: if isSignedIn() &&
+                       (isAdmin() || request.resource.data.userId == request.auth.uid) &&
+                       isValidAiAnalysis(request.resource.data);
+      allow update: if false;
+    }
+
+    // Explicit default deny for all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

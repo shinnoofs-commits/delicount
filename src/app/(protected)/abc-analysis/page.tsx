@@ -36,17 +36,16 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Calendar as CalendarIcon, Loader2, CalendarDays, Sun, Filter, PieChart, Package, Cloud, CloudRain, Snowflake, Maximize2, ClipboardList, Info, BarChart3, TrendingUp, DollarSign, Search, ArrowUpDown, ArrowUp, ArrowDown, Download } from 'lucide-react';
-import { format, startOfDay, endOfDay, startOfMonth, endOfMonth, getDay, addDays, subDays, isSameDay, subMonths } from "date-fns";
-import { ja } from "date-fns/locale";
-import holiday_jp from '@holiday-jp/holiday_jp';
-import { useTransactions } from "@/contexts/transaction-context";
+import { format, startOfDay, endOfDay, startOfMonth, endOfMonth, addDays, subDays } from "date-fns";
+import { useMonthlyAbcBoxes } from "@/hooks/useMonthlyAbcBoxes";
+import { buildProductLookupIndexes, aggregateMonthlyAbcBoxes } from "@/lib/abc-box";
 import { useProducts } from "@/contexts/product-context";
 import { useStores } from "@/contexts/store-context";
 import { useAdmin } from "@/hooks/useAdmin";
 import { cn } from "@/lib/utils";
 import { Separator } from "@/components/ui/separator";
 import { useChatbotContext } from "@/contexts/chatbot-context";
-import { type WeatherType, defaultCategories } from "@/lib/types";
+import { defaultCategories } from "@/lib/types";
 
 const dayLabels = ['月', '火', '水', '木', '金', '土', '日', '祝'];
 const dayOrder = [1, 2, 3, 4, 5, 6, 0, 7];
@@ -141,7 +140,6 @@ function DowAllTooltip({ active, payload, fullData }: any) {
 }
 
 function ABCAnalysisContent() {
-  const { wasteEntries, transactions, loading: wasteLoading, setFetchDateRange } = useTransactions();
   const { products, loading: productsLoading } = useProducts();
   const { stores } = useStores();
   const { isAdmin } = useAdmin();
@@ -149,6 +147,8 @@ function ABCAnalysisContent() {
   const { setChatContext, setPageTitle } = useChatbotContext();
 
   const [date, setDate] = useState<DateRange | undefined>(undefined);
+  const { boxes: monthlyAbcBoxes, loading: boxesLoading, progressText } = useMonthlyAbcBoxes(date?.from, date?.to);
+  const wasteLoading = boxesLoading;
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [selectedWasteDow, setSelectedWasteDow] = useState<number | null>(null);
   const [selectedCategoryForDetail, setSelectedCategoryForDetail] = useState<string | null>(null);
@@ -165,14 +165,6 @@ function ABCAnalysisContent() {
   useEffect(() => {
     setIsClient(true);
   }, []);
-
-  useEffect(() => {
-    if (date && date.from && setFetchDateRange) {
-      const fromDate = startOfDay(date.from);
-      const toDate = date.to ? endOfDay(date.to) : endOfDay(date.from);
-      setFetchDateRange({ from: fromDate, to: toDate });
-    }
-  }, [date, setFetchDateRange]);
 
   useEffect(() => {
     setVisibleProductsCount(50);
@@ -218,519 +210,21 @@ function ABCAnalysisContent() {
     return dates;
   }, [date, yesterdayStr]);
 
+  const productIndexes = useMemo(() => {
+    return buildProductLookupIndexes(products, stores);
+  }, [products, stores]);
+
   const analysisData = useMemo(() => {
     if (wasteLoading || productsLoading || !date || !date.from || validDates.length === 0) return null;
 
-    const dailyWeatherMap = new Map<string, WeatherType>();
-    const stockCheckMap = new Map<string, Map<number, { quantity: number, value: number }>>();
-
-    // Pre-index products for faster lookup
-    const productMapByStore = new Map<string, Map<string, any>>();
-    const productCodeNameMapByStore = new Map<string, Map<string, any>>();
-    const productCodeMapByStore = new Map<string, Map<string, any>>();
-    const productNameMapByStore = new Map<string, Map<string, any>>();
-
-    // 商品マスタ (storeId === 'master') のインデックス（優先紐付け）
-    const masterCodeMap = new Map<string, any>();
-    const masterNameMap = new Map<string, any>();
-    const masterIdMap = new Map<string, any>();
-
-    products.forEach(p => {
-        const normName = p.name ? p.name.replace(/[\s\u3000]+/g, '').replace(/（/g, '(').replace(/）/g, ')').trim().toLowerCase() : '';
-        const normCode = p.productCode ? String(p.productCode).replace(/^0+/, '').trim() : '';
-
-        if (p.storeId === 'master' || (p as any).isMaster) {
-            masterIdMap.set(p.id, p);
-            if (normCode) masterCodeMap.set(normCode, p);
-            if (normName && !masterNameMap.has(normName)) masterNameMap.set(normName, p);
-        }
-
-        if (!productMapByStore.has(p.storeId)) productMapByStore.set(p.storeId, new Map());
-        if (!productCodeNameMapByStore.has(p.storeId)) productCodeNameMapByStore.set(p.storeId, new Map());
-        if (!productCodeMapByStore.has(p.storeId)) productCodeMapByStore.set(p.storeId, new Map());
-        if (!productNameMapByStore.has(p.storeId)) productNameMapByStore.set(p.storeId, new Map());
-
-        productMapByStore.get(p.storeId)!.set(p.id, p);
-        if (normCode) {
-            productCodeNameMapByStore.get(p.storeId)!.set(`${normCode}|${p.name}`, p);
-            productCodeMapByStore.get(p.storeId)!.set(normCode, p);
-        }
-        if (normName && !productNameMapByStore.get(p.storeId)!.has(normName)) {
-            productNameMapByStore.get(p.storeId)!.set(normName, p);
-        }
+    return aggregateMonthlyAbcBoxes({
+      boxes: monthlyAbcBoxes,
+      validDates,
+      selectedCategory,
+      indexes: productIndexes,
+      weatherKeys: Object.keys(weatherLabels),
     });
-
-    const masterStore = stores?.find(s => s.id === 'master' || s.isMaster);
-    const validMasterCategories = new Set(
-      (masterStore?.categories || defaultCategories)
-        .filter(c => c && c.trim() && c !== '未分類')
-        .map(c => c.trim())
-    );
-
-    const resolveMasterCategory = (code?: string, name?: string, id?: string, fallbackCat?: string): string => {
-        const normCode = code ? String(code).replace(/^0+/, '') : '';
-        const normName = name ? name.replace(/[\s\u3000]+/g, '').replace(/（/g, '(').replace(/）/g, ')').trim().toLowerCase() : '';
-
-        let candidate: string | null = null;
-        // 1. 商品マスタ（商品コード一致）
-        if (normCode && masterCodeMap.has(normCode)) {
-            const cat = masterCodeMap.get(normCode)?.category;
-            if (cat && cat.trim()) candidate = cat.trim();
-        }
-        // 2. 商品マスタ（商品名一致）
-        else if (normName && masterNameMap.has(normName)) {
-            const cat = masterNameMap.get(normName)?.category;
-            if (cat && cat.trim()) candidate = cat.trim();
-        }
-        // 3. 商品マスタ（ID一致）
-        else if (id && masterIdMap.has(id)) {
-            const cat = masterIdMap.get(id)?.category;
-            if (cat && cat.trim()) candidate = cat.trim();
-        } else if (fallbackCat && fallbackCat.trim()) {
-            candidate = fallbackCat.trim();
-        }
-
-        // マスタ商品に存在する有効なカテゴリーのみ反映。削除されたカテゴリーは「未分類」に集約
-        if (candidate && validMasterCategories.has(candidate)) {
-            return candidate;
-        }
-        return '未分類';
-    };
-
-    const getResolvedProductId = (storeId: string, id: string, code?: string, name?: string) => {
-        const normalizedId = id?.replace(/^0+/, '');
-        const normalizedCode = code ? String(code).replace(/^0+/, '').trim() : '';
-        const normalizedName = name ? name.replace(/[\s\u3000]+/g, '').replace(/（/g, '(').replace(/）/g, ')').trim().toLowerCase() : '';
-        
-        // 1. 同一店舗内で商品名が一致する既存商品があればそのIDに集約（商品名同一商品の分裂を防止）
-        if (normalizedName) {
-            const prodByName = productNameMapByStore.get(storeId)?.get(normalizedName);
-            if (prodByName) {
-                return prodByName.id;
-            }
-            const masterByName = masterNameMap.get(normalizedName);
-            if (masterByName) {
-                return masterByName.id;
-            }
-        }
-
-        // 2. 次に商品コードで検索
-        let targetCode = normalizedCode;
-        if (!targetCode) {
-            const prod = productMapByStore.get(storeId)?.get(id);
-            if (prod?.productCode) {
-                targetCode = String(prod.productCode).replace(/^0+/, '').trim();
-            } else if (normalizedId && normalizedId.match(/^\d+$/)) {
-                targetCode = normalizedId;
-            }
-        }
-
-        if (targetCode) {
-            const representativeProd = productCodeMapByStore.get(storeId)?.get(targetCode);
-            if (representativeProd) {
-                return representativeProd.id;
-            }
-            const masterProd = masterCodeMap.get(targetCode);
-            if (masterProd) {
-                return masterProd.id;
-            }
-        }
-
-        // 3. IDで店舗内商品を検索
-        const found = productMapByStore.get(storeId)?.get(id);
-        if (found) return found.id;
-
-        return id;
-    };
-
-    wasteEntries.forEach(entry => {
-        const dateKey = format(startOfDay(entry.date), 'yyyy-MM-dd');
-        if (!validDates.includes(dateKey)) return;
-        const storeDateKey = `${dateKey}|${entry.storeId}`;
-        if (entry.weather) {
-            dailyWeatherMap.set(storeDateKey, entry.weather);
-        }
-    });
-
-    const synthesizedProducts = new Map<string, {name: string, category: string, price: number}>();
-
-    transactions.forEach(tx => {
-        if (tx.entryType !== 'STOCK_CHECK') return;
-        
-        const dateKey = format(startOfDay(tx.date), 'yyyy-MM-dd');
-        if (!validDates.includes(dateKey)) return;
-        const discValue = tx.discount?.value || 0;
-        if (discValue === 0) return; 
-
-        const storeDateKey = `${dateKey}|${tx.storeId}`;
-        tx.items.forEach(item => {
-            const currentProductId = getResolvedProductId(tx.storeId, item.productId, item.productCode, item.name);
-            const key = `${storeDateKey}|${currentProductId}`;
-            const baseProductId = currentProductId.split('__')[0];
-            const product = productMapByStore.get(tx.storeId)?.get(baseProductId);
-            const price = item.unitPrice ?? (product?.price || 0);
-
-            const cat = resolveMasterCategory(
-                item.productCode || product?.productCode,
-                item.name || product?.name,
-                product?.id || item.productId,
-                product?.category
-            );
-
-            synthesizedProducts.set(`${tx.storeId}|${currentProductId}`, {
-                name: product?.name || item.name,
-                category: cat,
-                price: price
-            });
-
-            if (!stockCheckMap.has(key)) stockCheckMap.set(key, new Map());
-            const existing = stockCheckMap.get(key)!.get(discValue) || { quantity: 0, value: 0 };
-            
-            stockCheckMap.get(key)!.set(discValue, {
-                quantity: existing.quantity + item.quantity,
-                value: existing.value + (item.quantity * price)
-            });
-        });
-    });
-
-    const salesMap = new Map<string, {
-      regSales: number,
-      d20Sales: number,
-      d30Sales: number,
-      d40Sales: number,
-      totalSalesValue: number
-    }>();
-
-    transactions.forEach(tx => {
-        if (tx.entryType !== 'SALE') return;
-        const dateKey = format(startOfDay(tx.date), 'yyyy-MM-dd');
-        if (!validDates.includes(dateKey)) return;
-        const storeDateKey = `${dateKey}|${tx.storeId}`;
-
-        tx.items.forEach(item => {
-            const currentProductId = getResolvedProductId(tx.storeId, item.productId, item.productCode, item.name);
-            const key = `${storeDateKey}|${currentProductId}`;
-            if (!salesMap.has(key)) {
-                salesMap.set(key, { regSales: 0, d20Sales: 0, d30Sales: 0, d40Sales: 0, totalSalesValue: 0 });
-            }
-            const s = salesMap.get(key)!;
-            const qty = item.quantity;
-            const discRate = item.discountRate || 0;
-            const baseProductId = currentProductId.split('__')[0];
-            const product = productMapByStore.get(tx.storeId)?.get(baseProductId);
-            const price = item.unitPrice ?? (product?.price || 0);
-
-            const cat = resolveMasterCategory(
-                item.productCode || product?.productCode,
-                item.name || product?.name,
-                product?.id || item.productId,
-                product?.category
-            );
-
-            synthesizedProducts.set(`${tx.storeId}|${currentProductId}`, {
-                name: product?.name || item.name,
-                category: cat,
-                price: price
-            });
-
-            const itemValue = price * qty * (1 - discRate);
-
-            s.totalSalesValue += itemValue;
-
-            if (discRate <= 0) {
-                s.regSales += qty;
-            } else if (discRate <= 0.25) {
-                s.d20Sales += qty;
-            } else if (discRate <= 0.35) {
-                s.d30Sales += qty;
-            } else {
-                s.d40Sales += qty;
-            }
-        });
-    });
-
-    const dailyProductData = new Map<string, { 
-      production: number, 
-      productionValue: number,
-      s20: number | null, 
-      s20Value: number,
-      s30: number | null, 
-      s30Value: number,
-      s40: number | null, 
-      s40Value: number,
-      waste: number,
-      wasteValue: number
-    }>();
-
-    wasteEntries.forEach(entry => {
-        const dateKey = format(startOfDay(entry.date), 'yyyy-MM-dd');
-        if (!validDates.includes(dateKey)) return;
-        
-        const storeDateKey = `${dateKey}|${entry.storeId}`;
-        if (entry.weather) {
-            dailyWeatherMap.set(storeDateKey, entry.weather);
-        }
-
-        entry.items.forEach(item => {
-            const currentProductId = getResolvedProductId(entry.storeId, item.productId, item.productCode, item.name);
-            const key = `${dateKey}|${entry.storeId}|${currentProductId}`;
-            let current = dailyProductData.get(key);
-            if (!current) {
-                current = { 
-                    production: 0, productionValue: 0, 
-                    s20: null, s20Value: 0, 
-                    s30: null, s30Value: 0, 
-                    s40: null, s40Value: 0, 
-                    waste: 0, wasteValue: 0 
-                };
-                dailyProductData.set(key, current);
-            }
-            current.waste += item.quantity;
-            const baseProductId = currentProductId.split('__')[0];
-            const product = productMapByStore.get(entry.storeId)?.get(baseProductId);
-            const price = item.unitPrice ?? (product?.price || 0);
-
-            const cat = resolveMasterCategory(
-                item.productCode || product?.productCode,
-                item.name || product?.name,
-                product?.id || item.productId,
-                product?.category
-            );
-
-            synthesizedProducts.set(`${entry.storeId}|${currentProductId}`, {
-                name: product?.name || item.name,
-                category: cat,
-                price: price
-            });
-
-            current.wasteValue += item.quantity * price;
-        });
-    });
-
-    stockCheckMap.forEach((milestones, key) => {
-        let item = dailyProductData.get(key);
-        if (!item) {
-            item = { 
-                production: 0, productionValue: 0, 
-                s20: null, s20Value: 0, 
-                s30: null, s30Value: 0, 
-                s40: null, s40Value: 0, 
-                waste: 0, wasteValue: 0 
-            };
-            dailyProductData.set(key, item);
-        }
-        const m20 = milestones.get(20);
-        if (m20) { item.s20 = m20.quantity; item.s20Value = m20.value; }
-        const m30 = milestones.get(30);
-        if (m30) { item.s30 = m30.quantity; item.s30Value = m30.value; }
-        const m40 = milestones.get(40);
-        if (m40) { item.s40 = m40.quantity; item.s40Value = m40.value; }
-    });
-
-    salesMap.forEach((_, key) => {
-        if (!dailyProductData.has(key)) {
-            dailyProductData.set(key, { 
-                production: 0, productionValue: 0, 
-                s20: null, s20Value: 0, 
-                s30: null, s30Value: 0, 
-                s40: null, s40Value: 0, 
-                waste: 0, wasteValue: 0 
-            });
-        }
-    });
-
-    const productStatsAll = new Map<string, any>();
-    const dayStats: Record<number, { waste: number; production: number; regSales: number; discSales: number; prodValue: number; actualValue: number; regValue: number }> = {};
-    const weatherStats: Record<string, { waste: number; production: number; regSales: number; discSales: number; prodValue: number; actualValue: number; regValue: number }> = {};
-    const matrixStats: Record<string, { waste: number; production: number; regSales: number; discSales: number }> = {};
-    const categoryStats: Record<string, { waste: number; production: number; regSales: number; discSales: number; prodValue: number; actualValue: number; regValue: number }> = {};
-
-    for (let i = 0; i < 8; i++) dayStats[i] = { waste: 0, production: 0, regSales: 0, discSales: 0, prodValue: 0, actualValue: 0, regValue: 0 };
-    Object.keys(weatherLabels).forEach(w => weatherStats[w] = { waste: 0, production: 0, regSales: 0, discSales: 0, prodValue: 0, actualValue: 0, regValue: 0 });
-
-    const allKeys = Array.from(dailyProductData.keys());
-
-    allKeys.forEach((key) => {
-        const [dateKey, storeId, productId] = key.split('|');
-        const baseProductId = productId.split('__')[0];
-        const product = productMapByStore.get(storeId)?.get(baseProductId);
-        const synth = synthesizedProducts.get(`${storeId}|${productId}`);
-        
-        if (!product && !synth) return;
-
-        const productName = (product?.name || synth?.name || '不明な商品').trim();
-        const normStatsName = productName.replace(/[\s\u3000]+/g, '').replace(/（/g, '(').replace(/）/g, ')').trim().toLowerCase();
-        const statsKey = `${storeId}|${normStatsName}`;
-
-        const productCategory = resolveMasterCategory(
-            product?.productCode,
-            productName,
-            product?.id || baseProductId,
-            synth?.category || product?.category
-        );
-        const productPrice = product?.price || synth?.price || 0;
-        const productCostPrice = product?.costPrice || 0;
-
-        let stats = productStatsAll.get(statsKey);
-        if (!stats) {
-            stats = {
-                id: product?.id || productId, storeId: storeId, name: productName, category: productCategory, price: productPrice, costPrice: productCostPrice,
-                production: 0, regSales: 0, d20Sales: 0, d30Sales: 0, d40Sales: 0, waste: 0,
-                prodValue: 0, actualValue: 0, regValue: 0, prodCostValue: 0,
-                regDow: { 0:0, 1:0, 2:0, 3:0, 4:0, 5:0, 6:0, 7:0 },
-                d20Dow: { 0:0, 1:0, 2:0, 3:0, 4:0, 5:0, 6:0, 7:0 },
-                dDiscDow: { 0:0, 1:0, 2:0, 3:0, 4:0, 5:0, 6:0, 7:0 }, 
-                wasteDow: { 0:0, 1:0, 2:0, 3:0, 4:0, 5:0, 6:0, 7:0 },
-                prodDow: { 0:0, 1:0, 2:0, 3:0, 4:0, 5:0, 6:0, 7:0 }
-            };
-            productStatsAll.set(statsKey, stats);
-        } else {
-            if (stats.price === 0 && productPrice > 0) stats.price = productPrice;
-            if (stats.costPrice === 0 && productCostPrice > 0) stats.costPrice = productCostPrice;
-            if (stats.category === '未分類' && productCategory !== '未分類') stats.category = productCategory;
-        }
-        
-        const entryDate = new Date(`${dateKey}T00:00:00`);
-        const isHoliday = holiday_jp.isHoliday(entryDate);
-        const dow = isHoliday ? 7 : getDay(entryDate);
-        const weather = dailyWeatherMap.get(`${dateKey}|${storeId}`) || 'sunny';
-
-        const dailyData = dailyProductData.get(key)!;
-        const { s20, s20Value, s30, s30Value, s40, s40Value, waste, wasteValue } = dailyData;
-
-        const price = productPrice;
-        const directSales = salesMap.get(key);
-        
-        let regSales = 0;
-        let d20Sales = 0;
-        let d30Sales = 0;
-        let d40Sales = 0;
-
-        if (directSales) {
-          regSales = directSales.regSales;
-          d20Sales = directSales.d20Sales;
-          d30Sales = directSales.d30Sales;
-          d40Sales = directSales.d40Sales;
-        } else {
-          regSales = 0;
-          d20Sales = s20 !== null ? Math.max(0, s20 - (s30 ?? s40 ?? waste)) : 0;
-          d30Sales = s30 !== null ? Math.max(0, s30 - (s40 ?? waste)) : 0;
-          d40Sales = s40 !== null ? Math.max(0, s40 - waste) : 0;
-        }
-        const discSalesTotal = d20Sales + d30Sales + d40Sales;
-        const totalSalesQty = regSales + discSalesTotal;
-
-        const production = totalSalesQty + waste;
-        const productionValue = production * price;
-        const productionCostValue = production * productCostPrice;
-        
-        let actualValue = 0;
-        let regValue = 0;
-
-        if (directSales) {
-          actualValue = directSales.totalSalesValue;
-          regValue = directSales.regSales * price;
-        } else {
-          regValue = regSales * price;
-          const getAvgPrice = (qty: number, val: number) => qty > 0 ? val / qty : price;
-          const d20Val = d20Sales * getAvgPrice(s20 ?? 0, s20Value) * 0.8;
-          const d30Val = d30Sales * getAvgPrice(s30 ?? 0, s30Value) * 0.7;
-          const d40Val = d40Sales * getAvgPrice(s40 ?? 0, s40Value) * 0.6;
-          actualValue = regValue + d20Val + d30Val + d40Val;
-        }
-
-        stats.production += production;
-        stats.regSales += regSales;
-        stats.d20Sales += d20Sales;
-        stats.d30Sales += d30Sales;
-        stats.d40Sales += d40Sales;
-        stats.waste += waste;
-        stats.prodValue += productionValue;
-        stats.prodCostValue += productionCostValue;
-        stats.actualValue += actualValue;
-        stats.regValue += regValue;
-
-        stats.prodDow[dow] += production;
-        stats.regDow[dow] += regSales;
-        stats.dDiscDow[dow] += discSalesTotal;
-        stats.wasteDow[dow] += waste;
-
-        const isSelectedCat = selectedCategory === 'all' || productCategory === selectedCategory;
-
-        if (isSelectedCat) {
-            dayStats[dow].production += production;
-            dayStats[dow].waste += waste;
-            dayStats[dow].regSales += regSales;
-            dayStats[dow].discSales += discSalesTotal;
-            dayStats[dow].prodValue += productionValue;
-            dayStats[dow].actualValue += actualValue;
-            dayStats[dow].regValue += regValue;
-        }
-        
-        if (!categoryStats[productCategory]) {
-          categoryStats[productCategory] = { waste: 0, production: 0, regSales: 0, discSales: 0, prodValue: 0, actualValue: 0, regValue: 0 };
-        }
-        categoryStats[productCategory].production += production;
-        categoryStats[productCategory].waste += waste;
-        categoryStats[productCategory].regSales += regSales;
-        categoryStats[productCategory].discSales += discSalesTotal;
-        categoryStats[productCategory].prodValue += productionValue;
-        categoryStats[productCategory].actualValue += actualValue;
-        categoryStats[productCategory].regValue += regValue;
-
-        if (isSelectedCat) {
-            weatherStats[weather].production += production;
-            weatherStats[weather].waste += waste;
-            weatherStats[weather].regSales += regSales;
-            weatherStats[weather].discSales += discSalesTotal;
-            weatherStats[weather].prodValue += productionValue;
-            weatherStats[weather].actualValue += actualValue;
-            weatherStats[weather].regValue += regValue;
-
-            const matrixKey = `${dow}-${weather}`;
-            if (!matrixStats[matrixKey]) matrixStats[matrixKey] = { waste: 0, production: 0, regSales: 0, discSales: 0 };
-            matrixStats[matrixKey].production += production;
-            matrixStats[matrixKey].waste += waste;
-            matrixStats[matrixKey].regSales += regSales;
-            matrixStats[matrixKey].discSales += discSalesTotal;
-        }
-    });
-
-    const productsForDisplay = Array.from(productStatsAll.values())
-        .filter(p => selectedCategory === 'all' || p.category === selectedCategory);
-
-    const totalProduction = productsForDisplay.reduce((sum, p) => sum + p.production, 0);
-    const totalWaste = productsForDisplay.reduce((sum, p) => sum + p.waste, 0);
-    const totalRegSales = productsForDisplay.reduce((sum, p) => sum + p.regSales, 0);
-    const totalD20Sales = productsForDisplay.reduce((sum, p) => sum + p.d20Sales, 0);
-    const totalD30Sales = productsForDisplay.reduce((sum, p) => sum + p.d30Sales, 0);
-    const totalD40Sales = productsForDisplay.reduce((sum, p) => sum + p.d40Sales, 0);
-    const totalDiscSales = productsForDisplay.reduce((sum, p) => sum + (p.d20Sales + p.d30Sales + p.d40Sales), 0);
-
-    const totalProdValue = productsForDisplay.reduce((sum, p) => sum + p.prodValue, 0);
-    const totalProdCostValue = productsForDisplay.reduce((sum, p) => sum + p.prodCostValue, 0);
-    const totalActualValue = productsForDisplay.reduce((sum, p) => sum + p.actualValue, 0);
-
-    const totalProdCostRate = totalProdValue > 0 ? (totalProdCostValue / totalProdValue) * 100 : 0;
-    const totalActualCostRate = totalActualValue > 0 ? (totalProdCostValue / totalActualValue) * 100 : 0;
-
-    return {
-      products: productsForDisplay,
-      dayStats,
-      weatherStats,
-      matrixStats,
-      categoryStats,
-      totalWaste,
-      totalProduction,
-      totalRegSales,
-      totalD20Sales,
-      totalD30Sales,
-      totalD40Sales,
-      totalDiscSales,
-      totalProdCostRate,
-      totalActualCostRate
-    };
-  }, [transactions, wasteEntries, products, stores, validDates, wasteLoading, productsLoading, selectedCategory, date]);
+  }, [monthlyAbcBoxes, productIndexes, validDates, wasteLoading, productsLoading, selectedCategory, date]);
 
   useEffect(() => {
     setPageTitle('廃棄クロス分析');
@@ -972,8 +466,11 @@ function ABCAnalysisContent() {
 
   if (!isClient || wasteLoading || productsLoading) {
     return (
-      <div className="flex h-screen items-center justify-center">
-        <Loader2 className="h-8 w-8 animate-spin" />
+      <div className="flex flex-col h-screen items-center justify-center gap-3">
+        <Loader2 className="h-8 w-8 animate-spin text-primary" />
+        {progressText && (
+          <p className="text-xs font-bold text-muted-foreground">{progressText}</p>
+        )}
       </div>
     );
   }

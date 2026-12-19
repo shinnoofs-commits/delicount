@@ -75,7 +75,7 @@ export class SCountAgent {
         const { name, args } = functionCallPart.functionCall;
 
         // モデルの発話そのものを履歴に追加（thought_signature等を保持）
-        contents.push(modelContent);
+        contents.push({ role: 'model', parts: modelContent.parts });
 
         // ツール実行（完全Read-Only）
         let toolResult: any;

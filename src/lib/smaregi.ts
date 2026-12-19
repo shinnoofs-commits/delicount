@@ -88,22 +88,27 @@ export async function fetchTransactions(dateStr: string, accessToken: string) {
 
 /**
  * Transforms a Smaregi transaction into our app's `Transaction` type
+ * Standardized on 税抜純売上 (Net Sales Tax-Excluded)
  */
 export function transformSmaregiTransaction(sTx: any, storeId: string): Transaction | null {
-  // If the transaction is canceled (cancelFlag = 1), ignore it
-  if (String(sTx.cancelFlag) === '1') {
+  // 取消済み取引を確実に除外（スマレジ Platform API v1 の取消フィールドは cancelDivision === '1'）
+  if (
+    String(sTx.cancelDivision) === '1' ||
+    String(sTx.cancelFlag) === '1' ||
+    String(sTx.disposeDivision) === '1'
+  ) {
     return null;
   }
 
-  // If the transaction is a return (transactionHeadDivision = 2), quantities should be negative
+  // If the transaction is a return (transactionHeadDivision = 2), quantities and amounts should be negative
   const isReturn = String(sTx.transactionHeadDivision) === '2';
   const multiplier = isReturn ? -1 : 1;
 
   const items: TransactionItem[] = [];
   
-  let totalSubtotal = 0;
-  let sumBundleDiscount = 0;
+  let totalSubtotal = 0; // 定価税抜総額
   let sumSingleDiscount = 0;
+  let sumNetExclusive = 0; // 明細の税抜純売上合計
 
   if (sTx.details && Array.isArray(sTx.details)) {
     for (const detail of sTx.details) {
@@ -119,18 +124,53 @@ export function transformSmaregiTransaction(sTx: any, storeId: string): Transact
       const bargainProportional = Number(detail.bargainDiscountProportional || 0);
 
       const totalItemDiscount = itemUnitDiscount + proportionalDiscount + couponProportional + bundleProportional + bargainProportional;
+      const signedItemDiscount = totalItemDiscount * multiplier;
+      const itemBasePrice = unitPrice * qty;
+      const taxDivision = detail.taxDivision !== undefined && detail.taxDivision !== null ? String(detail.taxDivision) : undefined;
       
-      sumSingleDiscount += totalItemDiscount;
-      totalSubtotal += (unitPrice * qty);
-
       const pCode = detail.productCode || '';
       const pName = detail.productName || '';
       const pCategory = detail.categoryName || '';
 
+      const normNameForBundle = pName.replace(/[\s\u3000]+/g, '');
+      const isBundleDummy =
+        normNameForBundle.includes('お買い得3p') ||
+        normNameForBundle.includes('お買い得2p') ||
+        normNameForBundle.includes('バンドル値引');
+
+      // Net tax-exclusive calculation:
+      // Smaregi API provides discountedSalesPriceTotalTaxExclusive for exact net sales (tax-excluded)
+      let itemNetExclusive = 0;
+      if (detail.discountedSalesPriceTotalTaxExclusive !== undefined && detail.discountedSalesPriceTotalTaxExclusive !== null) {
+        itemNetExclusive = Number(detail.discountedSalesPriceTotalTaxExclusive) * multiplier;
+      } else {
+        itemNetExclusive = itemBasePrice - signedItemDiscount;
+      }
+
+      // 定価ベース総額（内税商品 taxDivision === '0' は税込単価から内税が混入しないよう net + discount で算出）
+      const itemGrossForStats =
+        taxDivision === '0'
+          ? itemNetExclusive + signedItemDiscount
+          : unitPrice > 0
+            ? itemBasePrice
+            : itemNetExclusive;
+
+      if (!isBundleDummy) {
+        sumSingleDiscount += totalItemDiscount;
+        totalSubtotal += itemGrossForStats;
+        sumNetExclusive += itemNetExclusive;
+      }
+
+      let netUnitPrice = unitPrice;
+      if (detail.discountedSalesPriceTaxExclusive !== undefined && detail.discountedSalesPriceTaxExclusive !== null) {
+        netUnitPrice = Number(detail.discountedSalesPriceTaxExclusive);
+      } else if (qty !== 0) {
+        netUnitPrice = Math.round(itemNetExclusive / qty);
+      }
+
       let itemDiscRate = 0;
-      const basePrice = unitPrice * qty;
-      if (basePrice > 0) {
-        itemDiscRate = totalItemDiscount / basePrice;
+      if (Math.abs(itemGrossForStats) > 0) {
+        itemDiscRate = Math.max(0, signedItemDiscount / itemGrossForStats);
       }
 
       items.push({
@@ -138,31 +178,49 @@ export function transformSmaregiTransaction(sTx: any, storeId: string): Transact
         productCode: pCode,
         name: pName,
         quantity: qty,
-        unitPrice: unitPrice,
-        wasDiscounted: (totalItemDiscount > 0),
+        unitPrice: unitPrice, // 定価
+        netUnitPrice: netUnitPrice, // 値引後税抜単価
+        netAmount: itemNetExclusive, // 税抜純売上
+        discountAmount: signedItemDiscount, // スマレジ公式値引額
+        ...(taxDivision !== undefined ? { taxDivision } : {}),
+        wasDiscounted: (totalItemDiscount > 0 || itemNetExclusive < itemGrossForStats),
         discountRate: itemDiscRate,
         category: pCategory
       });
     }
   }
 
-  // Also include any transaction-level discounts that might not be proportionally distributed (just in case)
-  // Usually Smaregi distributes them, but if total discount > sum of item discounts, we adjust.
-  const headDiscount = Number(sTx.subtotalDiscountPrice || 0) + Number(sTx.couponDiscount || 0) + Number(sTx.pointDiscount || 0);
-  const totalDiscountAmount = Math.max(sumSingleDiscount, headDiscount);
-  
-  // Smaregi's sTx.total includes tax, but our app often operates on pre-tax subtotal or we just use sTx.total.
-  // sTx.total is the final amount paid.
-  const finalAmount = Number(sTx.total || (totalSubtotal - totalDiscountAmount));
+  // Taxes
+  const taxExclude = Number(sTx.taxExclude || 0) * multiplier;
+  const taxInclude = Number(sTx.taxInclude || 0) * multiplier;
+  const taxAmount = taxExclude + taxInclude;
+  const taxInclusiveTotal = Number(sTx.total || 0) * multiplier;
+
+  // Head-level discounts
+  const headDiscount = (Number(sTx.subtotalDiscountPrice || 0) + Number(sTx.couponDiscount || 0) + Number(sTx.pointDiscount || 0)) * multiplier;
+  const totalDiscountAmount = Math.max(sumSingleDiscount, Math.abs(headDiscount));
+
+  // Determine Net Sales Tax-Excluded (税抜純売上)
+  // Formula: 税込総支払額 (total) - 消費税額 (taxAmount)
+  // or sum of itemNetExclusive
+  let netSalesTaxExcluded = 0;
+  if (taxInclusiveTotal !== 0) {
+    netSalesTaxExcluded = taxInclusiveTotal - taxAmount;
+  } else {
+    netSalesTaxExcluded = sumNetExclusive || (totalSubtotal - totalDiscountAmount);
+  }
 
   return {
     id: sTx.transactionHeadId, // unique tx ID
     storeId: storeId,
     date: new Date(sTx.transactionDateTime), // e.g. 2026-06-16T12:34:56+09:00
     items,
-    totalAmount: totalSubtotal,
+    totalAmount: netSalesTaxExcluded, // ★ 税抜純売上を基準値とする
+    finalAmount: netSalesTaxExcluded, // ★ 税抜純売上
+    grossAmount: totalSubtotal, // 定価税抜総額
+    taxAmount: taxAmount, // 消費税額
+    taxInclusiveAmount: taxInclusiveTotal, // 税込総支払額
     discount: totalDiscountAmount > 0 ? { type: 'amount', value: totalDiscountAmount } : null,
-    finalAmount: finalAmount,
     paymentMethod: 'Cash', // Defaulting to Cash
     entryType: 'SALE'
   };

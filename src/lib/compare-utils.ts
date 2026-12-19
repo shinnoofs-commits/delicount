@@ -290,7 +290,8 @@ export function aggregateConditionStats(
       const itemPrice = (item.unitPrice && item.unitPrice > 0) ? item.unitPrice : price;
       const linePrice = itemPrice * qty;
       const discountVal = item.discountRate ? (linePrice * item.discountRate) : 0;
-      stat.salesAmount += Math.max(0, linePrice - discountVal);
+      const calculatedNet = item.netAmount !== undefined ? item.netAmount : Math.max(0, linePrice - discountVal);
+      stat.salesAmount += calculatedNet;
     });
   });
 

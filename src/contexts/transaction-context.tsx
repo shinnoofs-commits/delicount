@@ -8,6 +8,7 @@ import { useStores } from './store-context';
 import { useStoreSelection } from './store-selection-context';
 import { collection, doc, writeBatch, updateDoc, onSnapshot, query, Unsubscribe, where, getDocs, setDoc, getDoc } from 'firebase/firestore';
 import { useToast } from '@/hooks/use-toast';
+import { invalidateMonthlyAbcBoxCache } from '@/hooks/useMonthlyAbcBoxes';
 import { startOfDay, endOfDay, startOfMonth, format } from 'date-fns';
 
 interface TransactionContextType {
@@ -115,7 +116,7 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
     }
 
     const unsubscribers: Unsubscribe[] = [];
-    let pendingTxFetches = uniqueStoreIds.length;
+    let isCancelled = false;
 
     uniqueStoreIds.forEach(storeId => {
       // Fetch Daily Wastes via onSnapshot
@@ -126,6 +127,7 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
       );
 
       const unsub = onSnapshot(q, (snapshot) => {
+        if (isCancelled) return;
         let currentStoreEntries: WasteEntry[] = [];
 
         snapshot.docs.forEach(doc => {
@@ -154,71 +156,100 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
           return [...otherEntries, ...currentStoreEntries];
         });
       }, (error) => {
+        if (isCancelled) return;
         if (user) {
           errorEmitter.emit('permission-error', new FirestorePermissionError({ path: `stores/${storeId}/daily_wastes`, operation: 'list' }));
         }
       });
       unsubscribers.push(unsub);
-
-      // Fetch Daily Transactions via getDocs
-      const fetchTransactionsBox = async () => {
-        try {
-          const qt = query(
-            collection(firestore, 'stores', storeId, 'daily_transactions'),
-            where('date', '>=', fromDate),
-            where('date', '<=', toDate)
-          );
-          const snapshot = await getDocs(qt);
-
-          let allTxs: Transaction[] = [];
-          snapshot.docs.forEach(doc => {
-            const data = doc.data() as DailyTransactionBox;
-            const dateStr = doc.id;
-            const d: any = data.date;
-            const boxDate = d?.toDate ? d.toDate() : new Date(d);
-
-            if (data.transactions && Array.isArray(data.transactions)) {
-              const txsWithStore = data.transactions.map(t => ({
-                ...t,
-                storeId,
-                // @ts-ignore
-                date: (t.date && typeof t.date === 'object' && typeof t.date.toDate === 'function') ? t.date.toDate() : new Date(t.date as any)
-              }));
-              allTxs.push(...txsWithStore);
-              // Cache per daily box
-              txBoxCacheRef.current.set(`${storeId}_${dateStr}`, {
-                date: boxDate,
-                txs: txsWithStore
-              });
-            }
-          });
-
-          setTransactions(prev => {
-            const otherTransactions = prev.filter(t => t.storeId !== storeId);
-            return [...otherTransactions, ...allTxs];
-          });
-        } catch (error) {
-          console.error("Fetch daily transactions error:", error);
-          if (user) {
-            errorEmitter.emit('permission-error', new FirestorePermissionError({ path: `stores/${storeId}/daily_transactions`, operation: 'list' }));
-          }
-        } finally {
-          pendingTxFetches--;
-          if (pendingTxFetches <= 0) {
-            setLoading(false);
-          }
-        }
-      };
-
-      fetchTransactionsBox();
     });
 
-    return () => unsubscribers.forEach(unsub => unsub());
+    // Fetch Daily Transactions for all selected stores in parallel, then update state once
+    const fetchAllStoreTransactions = async () => {
+      try {
+        const results = await Promise.all(
+          uniqueStoreIds.map(async (storeId) => {
+            try {
+              const qt = query(
+                collection(firestore, 'stores', storeId, 'daily_transactions'),
+                where('date', '>=', fromDate),
+                where('date', '<=', toDate)
+              );
+              const snapshot = await getDocs(qt);
+
+              const storeTxs: Transaction[] = [];
+              snapshot.docs.forEach(doc => {
+                const data = doc.data() as DailyTransactionBox;
+                const dateStr = doc.id;
+                const d: any = data.date;
+                const boxDate = d?.toDate ? d.toDate() : new Date(d);
+
+                if (data.transactions && Array.isArray(data.transactions)) {
+                  const txsWithStore = data.transactions.map(t => ({
+                    ...t,
+                    storeId,
+                    // @ts-ignore
+                    date: (t.date && typeof t.date === 'object' && typeof t.date.toDate === 'function') ? t.date.toDate() : new Date(t.date as any)
+                  }));
+                  storeTxs.push(...txsWithStore);
+                  // Cache per daily box
+                  txBoxCacheRef.current.set(`${storeId}_${dateStr}`, {
+                    date: boxDate,
+                    txs: txsWithStore
+                  });
+                }
+              });
+              return storeTxs;
+            } catch (error) {
+              console.error("Fetch daily transactions error:", error);
+              if (user && !isCancelled) {
+                errorEmitter.emit('permission-error', new FirestorePermissionError({ path: `stores/${storeId}/daily_transactions`, operation: 'list' }));
+              }
+              return [] as Transaction[];
+            }
+          })
+        );
+
+        if (!isCancelled) {
+          setTransactions(results.flat());
+        }
+      } finally {
+        if (!isCancelled) {
+          setLoading(false);
+        }
+      }
+    };
+
+    fetchAllStoreTransactions();
+
+    return () => {
+      isCancelled = true;
+      unsubscribers.forEach(unsub => unsub());
+    };
 
   }, [firestore, user, isUserLoading, isAdmin, isAdminLoading, userStore, selectedStoreIds, storesLoading, fetchDateRange]);
 
 
   const lastWasteSubmissionRef = useRef<{ hash: string; timestamp: number } | null>(null);
+
+  // 月次ABCサマリーBoxの該当1日分をバックグラウンドで再集計・更新する（UIをブロックしない）
+  const triggerAbcBoxRebuild = useCallback(async (storeId: string, dateStr: string) => {
+    invalidateMonthlyAbcBoxCache(storeId, dateStr.slice(0, 7));
+    if (!user) return;
+    try {
+      const token = await user.getIdToken();
+      await fetch('/api/abc-boxes', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ storeId, date: dateStr }),
+      });
+    } catch (err) {
+      console.warn('[ABC-Box] Background rebuild trigger failed:', err);
+    }
+  }, [user]);
 
   const addWasteEntry = useCallback(async (wasteEntryData: Omit<WasteEntry, 'id' | 'userId'>) => {
     if (!firestore || !user) return;
@@ -263,6 +294,7 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
         });
       }
       wasteBoxCacheRef.current.delete(`${wasteEntryData.storeId}_${dateStr}`);
+      void triggerAbcBoxRebuild(wasteEntryData.storeId, dateStr);
       toast({ title: '廃棄を登録しました', description: `合計廃棄額 ¥${wasteEntryData.totalWasteCost.toLocaleString()} が記録されました` });
     } catch (e) {
       if (user) {
@@ -271,7 +303,7 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
         }));
       }
     }
-  }, [firestore, user, toast]);
+  }, [firestore, user, toast, triggerAbcBoxRebuild]);
 
   const addTransaction = useCallback(async (transactionData: Omit<Transaction, 'id'>) => {
     if (!firestore || !user) return;
@@ -303,6 +335,7 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
       }
 
       txBoxCacheRef.current.delete(`${transactionData.storeId}_${dateStr}`);
+      void triggerAbcBoxRebuild(transactionData.storeId, dateStr);
       setTransactions(prev => [...prev, { ...newTx, storeId: transactionData.storeId, date: dateObj } as Transaction]);
 
       toast({
@@ -316,7 +349,7 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
         }));
       }
     }
-  }, [firestore, user, toast]);
+  }, [firestore, user, toast, triggerAbcBoxRebuild]);
 
   const deleteWasteEntries = useCallback(async (storeId: string, entryIds: string[]) => {
     if (!firestore || !user) return;
@@ -342,7 +375,10 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
          }
       }
       await batch.commit();
-      groupedByDate.forEach((_, dateStr) => wasteBoxCacheRef.current.delete(`${storeId}_${dateStr}`));
+      groupedByDate.forEach((_, dateStr) => {
+        wasteBoxCacheRef.current.delete(`${storeId}_${dateStr}`);
+        void triggerAbcBoxRebuild(storeId, dateStr);
+      });
       toast({ title: `${entryIds.length}件のデータを削除しました` });
     } catch (error) {
       if (user) {
@@ -351,7 +387,7 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
         }));
       }
     }
-  }, [firestore, toast, user, wasteEntries]);
+  }, [firestore, toast, user, wasteEntries, triggerAbcBoxRebuild]);
 
   const updateDailyWeather = useCallback(async (storeId: string, date: Date, weather: WeatherType) => {
     if (!firestore || !user) return;
@@ -364,6 +400,7 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
         const updatedEntries = boxData.entries.map(e => ({ ...e, weather }));
         await updateDoc(boxRef, { entries: updatedEntries });
         wasteBoxCacheRef.current.delete(`${storeId}_${dateStr}`);
+        void triggerAbcBoxRebuild(storeId, dateStr);
       }
     } catch (e) {
       console.error('Failed to sync daily weather by querying', e);
@@ -373,7 +410,7 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
         }));
       }
     }
-  }, [firestore, user]);
+  }, [firestore, user, triggerAbcBoxRebuild]);
 
   const updateWasteEntry = useCallback(async (storeId: string, entryId: string, date: Date, items: WasteItem[], totalWasteCost: number, weather: WeatherType) => {
     if (!firestore || !user) return;
@@ -393,6 +430,7 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
         });
         await updateDoc(boxRef, { entries: updatedEntries });
         wasteBoxCacheRef.current.delete(`${storeId}_${dateStr}`);
+        void triggerAbcBoxRebuild(storeId, dateStr);
         toast({ title: 'データを更新しました' });
       }
     } catch (error) {
@@ -402,7 +440,7 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
         }));
       }
     }
-  }, [firestore, toast, user]);
+  }, [firestore, toast, user, triggerAbcBoxRebuild]);
   
   const updateTransaction = useCallback(async (storeId: string, txId: string, data: Partial<Transaction>) => {
     if (!firestore || !user) return;
@@ -420,6 +458,7 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
         const updatedTxs = boxData.transactions.map(t => t.id === txId ? { ...t, ...data } : t);
         await updateDoc(boxRef, { transactions: updatedTxs });
         txBoxCacheRef.current.delete(`${storeId}_${dateStr}`);
+        void triggerAbcBoxRebuild(storeId, dateStr);
         
         setTransactions(prev => prev.map(t => t.id === txId ? { ...t, ...data } as Transaction : t));
         toast({ title: '在庫データを更新しました' });
@@ -431,7 +470,7 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
         }));
       }
     }
-  }, [firestore, user, toast, transactions]);
+  }, [firestore, user, toast, transactions, triggerAbcBoxRebuild]);
 
   const deleteTransactions = useCallback(async (storeId: string, txIds: string[]) => {
     if (!firestore || !user) return;
@@ -459,7 +498,10 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
       }
       
       await batch.commit();
-      groupedByDate.forEach((_, dateStr) => txBoxCacheRef.current.delete(`${storeId}_${dateStr}`));
+      groupedByDate.forEach((_, dateStr) => {
+        txBoxCacheRef.current.delete(`${storeId}_${dateStr}`);
+        void triggerAbcBoxRebuild(storeId, dateStr);
+      });
       
       setTransactions(prev => prev.filter(t => !txIds.includes(t.id)));
       toast({ title: `${txIds.length}件のデータを削除しました` });
@@ -470,7 +512,7 @@ export function TransactionProvider({ children }: { children: React.ReactNode })
         }));
       }
     }
-  }, [firestore, user, toast, transactions]);
+  }, [firestore, user, toast, transactions, triggerAbcBoxRebuild]);
 
   const value = useMemo(() => ({
     transactions,

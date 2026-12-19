@@ -1,6 +1,6 @@
 'use client';
 
-import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useRef } from 'react';
 import { useStores } from './store-context';
 import { useAdmin } from '@/hooks/useAdmin';
 
@@ -15,11 +15,18 @@ export function StoreSelectionProvider({ children }: { children: React.ReactNode
   const { stores, loading: storesLoading } = useStores();
   const { isAdmin } = useAdmin();
   const [selectedStoreIds, setSelectedStoreIds] = useState<string[]>([]);
+  const initializedRef = useRef(false);
 
-  // Selected stores default to empty, letting users select them explicitly.
+  // Auto-select all selectable stores once stores load so analysis pages display data immediately
   useEffect(() => {
-    // Keep empty by default
-  }, []);
+    if (!storesLoading && stores.length > 0 && !initializedRef.current) {
+      const selectable = stores.filter(s => !s.isAdmin && !s.isMaster && s.id !== 'master');
+      if (selectable.length > 0) {
+        initializedRef.current = true;
+        setSelectedStoreIds(selectable.map(s => s.id));
+      }
+    }
+  }, [stores, storesLoading, isAdmin]);
 
   const value = useMemo(() => ({
     selectedStoreIds,

@@ -3,6 +3,7 @@ import { getSmaregiAccessToken, fetchTransactions, transformSmaregiTransaction }
 import { adminDb } from '@/lib/firebase-admin';
 import { Transaction } from '@/lib/types';
 import { syncDailyProductionToDeliSupporter } from '@/lib/sync-delisupporter';
+import { loadStoresAndProductsAdmin, rebuildDailyInMonthlyAbcBox } from '@/lib/abc-box-server';
 
 export const maxDuration = 300; // Allow execution up to 5 minutes if on Vercel or App Hosting (requires correct billing setup)
 
@@ -114,9 +115,30 @@ export async function GET(request: NextRequest) {
       await batch.commit();
     }
 
-    // 6. DeliSupporterへの実績連携（夜間締め実行時のみ、または明示的パラメータ指定時）
+    // 5.5. 月次ABCサマリーBox（monthly_abc_boxes）の当日分を自動更新
+    const abcBoxResults: any[] = [];
+    if (storeDailyGroups.size > 0) {
+      try {
+        const targetStoreIds = Array.from(storeDailyGroups.keys());
+        const { indexes } = await loadStoresAndProductsAdmin(targetStoreIds);
+        for (const storeId of targetStoreIds) {
+          try {
+            const boxRes = await rebuildDailyInMonthlyAbcBox(storeId, targetDateStr, indexes);
+            abcBoxResults.push({ storeId, status: 'success', ...boxRes });
+          } catch (boxErr: any) {
+            console.error(`[ABC-Box] Failed to update monthly box for store ${storeId}:`, boxErr);
+            abcBoxResults.push({ storeId, status: 'error', error: boxErr.message });
+          }
+        }
+      } catch (err: any) {
+        console.error('[ABC-Box] Failed to load product indexes for monthly box update:', err);
+      }
+    }
+
+    // 6. DeliSupporterへの実績連携（夜間締め実行時のみ、または明示的パラメータ指定時。syncDeliSupporter=false で抑止可能）
     const nowJstHour = (now.getUTCHours() + 9) % 24;
-    const isEodRun = url.searchParams.get('syncDeliSupporter') === 'true' || (nowJstHour >= 21 || nowJstHour <= 5);
+    const syncParam = url.searchParams.get('syncDeliSupporter');
+    const isEodRun = syncParam === 'false' ? false : (syncParam === 'true' || (nowJstHour >= 21 || nowJstHour <= 5));
     const isAutoSyncEnabled = process.env.AUTO_SYNC_DELISUPPORTER !== 'false';
 
     const syncResults: any[] = [];
@@ -143,6 +165,7 @@ export async function GET(request: NextRequest) {
       success: true,
       count: smaregiTransactions.length,
       date: targetDateStr,
+      abcBoxUpdate: abcBoxResults.length > 0 ? abcBoxResults : undefined,
       delisupporterSync: syncResults.length > 0 ? syncResults : undefined,
     });
 

@@ -92,7 +92,11 @@ export type TransactionItem = {
   productCode?: string;
   name: string;
   quantity: number;
-  unitPrice: number;
+  unitPrice: number; // 定価税抜単価（内税商品は税込単価）
+  netUnitPrice?: number; // 値引後税抜単価
+  netAmount?: number; // 値引後税抜売上合計（税抜純売上）
+  discountAmount?: number; // スマレジ公式値引額（単品＋小計按分＋バンドル按分＋クーポン等）
+  taxDivision?: string; // '0':内税, '1':外税, '2':非課税
   wasDiscounted: boolean;
   discountRate?: number;
   category?: string;
@@ -107,7 +111,10 @@ export type Transaction = {
   storeId: string;
   date: Date;
   items: TransactionItem[];
-  totalAmount: number;
+  totalAmount: number; // 税抜純売上
+  grossAmount?: number; // 定価税抜総額
+  taxAmount?: number; // 消費税額
+  taxInclusiveAmount?: number; // 税込支払総額
   discount: {
     type: 'percentage' | 'amount';
     value: number;
@@ -168,4 +175,37 @@ export type ProductionEntry = {
   items: ProductionItem[];
   totalProductionCount: number;
   entryType?: 'ADDITIONAL';
+};
+
+export type DailyAbcProductSummary = {
+  id: string;
+  name: string;
+  code?: string;
+  cat: string;
+  price: number;
+  cost: number;
+  prod: number;
+  reg: number;
+  d20: number;
+  d30: number;
+  d40: number;
+  waste: number;
+  prodVal: number;
+  prodCostVal: number;
+  actualVal: number;
+  regVal: number;
+};
+
+export type DailyAbcDayEntry = {
+  dow: number; // 0(日)〜6(土), 7(祝)
+  weather: WeatherType;
+  items: DailyAbcProductSummary[];
+};
+
+export type MonthlyAbcBox = {
+  id: string; // YYYY-MM
+  storeId: string;
+  month: string; // YYYY-MM
+  updatedAt: string; // ISO string
+  days: Record<string, DailyAbcDayEntry>; // key: YYYY-MM-DD
 };

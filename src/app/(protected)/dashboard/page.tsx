@@ -535,13 +535,17 @@ export default function DashboardPage() {
         const to = date?.to ? endOfDay(date.to) : (date?.from ? endOfDay(date.from) : null);
         return from && to && d >= from && d <= to;
     }).reduce((acc, t) => {
-        acc.totalSales += t.finalAmount;
+        const netSales = t.taxAmount !== undefined 
+          ? t.totalAmount 
+          : (t.finalAmount ? Math.round(t.finalAmount / 1.08) : t.totalAmount);
+
+        acc.totalSales += netSales;
         if (t.discount) acc.totalDiscountsCount++;
         
         const hour = new Date(t.date).getHours();
-        if (hour >= 10 && hour < 13) acc.hourlySales.slot10to13 += t.finalAmount;
-        if (hour >= 16 && hour < 18) acc.hourlySales.slot16to18 += t.finalAmount;
-        if (hour >= 18 && hour < 19) acc.hourlySales.slot18to19 += t.finalAmount;
+        if (hour >= 10 && hour < 13) acc.hourlySales.slot10to13 += netSales;
+        if (hour >= 16 && hour < 18) acc.hourlySales.slot16to18 += netSales;
+        if (hour >= 18 && hour < 19) acc.hourlySales.slot18to19 += netSales;
         
         return acc;
     }, { 

@@ -7,7 +7,7 @@ import { getStorage } from 'firebase-admin/storage';
 if (getApps().length === 0) {
   try {
     initializeApp({
-      projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID,
+      projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || 'ver41-13613744-4a01f',
     });
   } catch (error: any) {
     console.error('Firebase admin initialization error', error.stack);
